@@ -1,0 +1,9 @@
+[package]
+name = "rustnet-client"
+version = "0.1.0"
+edition = "2021"
+description = "Application library for the rustnet userspace stack"
+license = "MIT"
+
+[dependencies]
+rustnet-ipc = { path = "../rustnet-ipc" }

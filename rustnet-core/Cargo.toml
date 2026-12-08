@@ -1,0 +1,8 @@
+[package]
+name = "rustnet-core"
+version = "0.1.0"
+edition = "2021"
+description = "Userspace IPv4, ICMP, UDP, and TCP"
+license = "MIT"
+
+[dependencies]

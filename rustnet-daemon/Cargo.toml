@@ -1,0 +1,13 @@
+[package]
+name = "rustnet-daemon"
+version = "0.1.0"
+edition = "2021"
+description = "Userspace IPv4 stack process for Windows"
+license = "MIT"
+
+[dependencies]
+env_logger = "0.11"
+log = "0.4"
+rustnet-core = { path = "../rustnet-core" }
+rustnet-ipc = { path = "../rustnet-ipc" }
+wintun = "0.5"
