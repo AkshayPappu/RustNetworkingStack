@@ -77,7 +77,7 @@ sequenceDiagram
 | `rustnet-daemon` | The process. One thread reads Wintun. One thread owns the stack. Pipe threads only move bytes. |
 | `rustnet-client` | The library an application links. |
 
-Reading order matches the code: `checksum.rs`, `ipv4.rs`, `icmp.rs`, `udp.rs`, `tcp.rs`, `stack.rs`, then the daemon.
+Reading order matches the code: `checksum.rs`, `ipv4.rs`, `icmp.rs`, `udp.rs`, `tcp.rs`, `stack.rs`, `tests/scripted_peer.rs`, then the daemon.
 
 ## What v1 implements
 
