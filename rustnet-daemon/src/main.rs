@@ -1,11 +1,11 @@
 //! The rustnet process.
 //!
-//! One thread blocks in Wintun, reading IPv4 packets Windows routed back to
+//! One thread blocks in Wintun, reading packets Windows routed back to
 //! the adapter. One thread owns the stack and is the only code that changes
 //! TCP, UDP, or ICMP state. Pipe threads move bytes and nothing else.
 
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -18,6 +18,7 @@ use rustnet_core::{Recv, Stack, StackConfig, StackEvent};
 use rustnet_ipc::{accept, ClientMsg, ServerMsg, PIPE_NAME};
 
 const STACK_IP: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 2);
+const STACK_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x200, 0, 0, 0, 0, 0, 2);
 const ADAPTER_IP: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
 const ADAPTER_MASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
 const ADAPTER_GUID: u128 = 0x4e8a_7c21_5b19_4d2e_a6c3_91f0_88ab_17cd;
@@ -95,8 +96,8 @@ fn run() -> Result<(), String> {
             .map_err(|err| format!("start Wintun session: {err:?}"))?,
     );
 
-    log::info!("RustNet adapter is {ADAPTER_IP}/24");
-    log::info!("stack address is {STACK_IP}, MTU 1280");
+    log::info!("RustNet adapter is {ADAPTER_IP}/24 and fd00:200::1/64");
+    log::info!("stack addresses are {STACK_IP} and {STACK_IPV6}, MTU 1280");
     log::info!("listening on {PIPE_NAME}");
     log::info!("if packets never return, run scripts\\enable-nat.ps1 from an elevated PowerShell");
 
@@ -114,7 +115,9 @@ fn run() -> Result<(), String> {
     let accept_tx = work_tx;
     thread::spawn(move || accept_loop(accept_tx));
 
-    let mut stack = Stack::new(QueuePhy::default(), StackConfig::new(STACK_IP));
+    let mut config = StackConfig::new(STACK_IP);
+    config.local_ipv6 = Some(STACK_IPV6);
+    let mut stack = Stack::new(QueuePhy::default(), config);
     let mut daemon = Daemon {
         clients: HashMap::new(),
         conn_client: HashMap::new(),

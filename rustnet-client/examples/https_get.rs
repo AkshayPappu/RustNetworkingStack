@@ -1,22 +1,29 @@
 use std::env;
-use std::io::{self, Write};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;
 
 use rustnet_client::RustNet;
 
+fn choose_ip(net: &RustNet, text: &str) -> io::Result<IpAddr> {
+    if let Ok(ip) = text.parse() {
+        return Ok(ip);
+    }
+    let addrs = net.resolve(text)?;
+    if let Some(ip) = addrs.iter().copied().find(IpAddr::is_ipv4) {
+        return Ok(ip);
+    }
+    addrs
+        .into_iter()
+        .find(IpAddr::is_ipv6)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "dns lookup returned no address"))
+}
+
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let Some(text) = args.next() else {
-        eprintln!("usage: http_get <ipv4> [path]");
+        eprintln!("usage: https_get <name-or-address> [path]");
         return ExitCode::from(2);
-    };
-    let ip: Ipv4Addr = match text.parse() {
-        Ok(ip) => ip,
-        Err(_) => {
-            eprintln!("expected an IPv4 address, got {text}");
-            return ExitCode::from(2);
-        }
     };
     let path = args.next().unwrap_or_else(|| "/".to_string());
     let net = match RustNet::connect_default() {
@@ -26,22 +33,29 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let mut tcp = match net.tcp_connect(SocketAddrV4::new(ip, 80)) {
+    let ip = match choose_ip(&net, &text) {
+        Ok(ip) => ip,
+        Err(err) => {
+            eprintln!("{text}: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut tcp = match net.connect_tls(SocketAddr::new(ip, 443), &text) {
         Ok(tcp) => tcp,
         Err(err) => {
-            eprintln!("tcp connect {ip}:80 failed: {err}");
+            eprintln!("tls connect {text}:443 failed: {err}");
             return ExitCode::from(1);
         }
     };
-    let request = format!("GET {path} HTTP/1.0\r\nHost: {ip}\r\n\r\n");
-    if let Err(err) = tcp.send(request.as_bytes()) {
+    let request = format!("GET {path} HTTP/1.0\r\nHost: {text}\r\n\r\n");
+    if let Err(err) = tcp.write_all(request.as_bytes()) {
         eprintln!("send failed: {err}");
         return ExitCode::from(1);
     }
     let mut buf = [0u8; 4096];
     let mut stdout = io::stdout().lock();
     loop {
-        match tcp.recv(&mut buf) {
+        match tcp.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 if stdout.write_all(&buf[..n]).is_err() {

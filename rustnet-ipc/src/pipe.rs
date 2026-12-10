@@ -1,9 +1,10 @@
-//! Synchronous byte-mode named pipes.
+//! Byte-mode named pipes.
 //!
 //! The daemon creates each instance with an ACL that lets a normal user talk
-//! to an elevated process. The read handle and its duplicate can block on
-//! different threads. [`PipeEnd`] is shareable so a client can close the read
-//! handle from another thread and unblock a reader.
+//! to an elevated process. Reads and writes use overlapped I/O so one thread
+//! can wait for a frame while another thread sends one. [`PipeEnd`] is
+//! shareable so a client can close the read handle from another thread and
+//! unblock a reader.
 
 use std::ffi::OsStr;
 use std::io;
@@ -12,20 +13,21 @@ use std::ptr;
 use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, GetLastError, LocalFree, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    DUPLICATE_SAME_ACCESS, FALSE, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, DuplicateHandle, GetLastError, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, DUPLICATE_SAME_ACCESS, FALSE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, SetNamedPipeHandleState, WaitNamedPipeW, PIPE_READMODE_BYTE,
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, WaitForSingleObject, INFINITE};
 
 use crate::proto::read_frame;
 
@@ -77,7 +79,11 @@ impl PipeEnd {
     pub fn close(&self) {
         let prev = self.handle.swap(0, Ordering::SeqCst);
         if prev != 0 && prev != INVALID_HANDLE_VALUE as isize {
-            unsafe { CloseHandle(prev as HANDLE) };
+            let handle = prev as HANDLE;
+            unsafe {
+                CancelIoEx(handle, ptr::null_mut());
+                CloseHandle(handle);
+            }
         }
     }
 
@@ -113,20 +119,18 @@ impl PipeEnd {
             return Ok(0);
         }
         let handle = self.raw()?;
-        let mut read = 0u32;
+        let event = Event::new()?;
+        let mut overlapped = overlapped(event.raw());
         let ok = unsafe {
             ReadFile(
                 handle,
                 buf.as_mut_ptr().cast(),
                 buf.len().min(u32::MAX as usize) as u32,
-                &mut read,
                 ptr::null_mut(),
+                &mut overlapped,
             )
         };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(read as usize)
+        finish_io(handle, ok, &mut overlapped)
     }
 
     fn write_some(&self, buf: &[u8]) -> io::Result<usize> {
@@ -134,20 +138,67 @@ impl PipeEnd {
             return Ok(0);
         }
         let handle = self.raw()?;
-        let mut wrote = 0u32;
+        let event = Event::new()?;
+        let mut overlapped = overlapped(event.raw());
         let ok = unsafe {
             WriteFile(
                 handle,
                 buf.as_ptr().cast(),
                 buf.len().min(u32::MAX as usize) as u32,
-                &mut wrote,
                 ptr::null_mut(),
+                &mut overlapped,
             )
         };
-        if ok == 0 {
+        finish_io(handle, ok, &mut overlapped)
+    }
+}
+
+struct Event(HANDLE);
+
+impl Event {
+    fn new() -> io::Result<Self> {
+        let handle = unsafe { CreateEventW(ptr::null(), FALSE, FALSE, ptr::null()) };
+        if handle.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Self(handle))
+        }
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn overlapped(event: HANDLE) -> OVERLAPPED {
+    let mut overlapped = unsafe { std::mem::zeroed::<OVERLAPPED>() };
+    overlapped.hEvent = event;
+    overlapped
+}
+
+fn finish_io(handle: HANDLE, immediate: i32, overlapped: &mut OVERLAPPED) -> io::Result<usize> {
+    if immediate == 0 {
+        let err = unsafe { GetLastError() };
+        if err != ERROR_IO_PENDING {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        let waited = unsafe { WaitForSingleObject(overlapped.hEvent, INFINITE) };
+        if waited != WAIT_OBJECT_0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(wrote as usize)
+    }
+    let mut transferred = 0u32;
+    let ok = unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, FALSE) };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(transferred as usize)
     }
 }
 
@@ -167,10 +218,27 @@ impl Drop for PipeEnd {
 
 pub fn accept(name: &str) -> io::Result<(PipeEnd, PipeEnd)> {
     let handle = create_instance(name)?;
-    let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) };
+    let event = Event::new()?;
+    let mut overlapped = overlapped(event.raw());
+    let connected = unsafe { ConnectNamedPipe(handle, &mut overlapped) };
     if connected == 0 {
         let err = unsafe { GetLastError() };
-        if err != ERROR_PIPE_CONNECTED {
+        if err == ERROR_IO_PENDING {
+            let waited = unsafe { WaitForSingleObject(overlapped.hEvent, INFINITE) };
+            if waited != WAIT_OBJECT_0 {
+                unsafe { CloseHandle(handle) };
+                return Err(io::Error::last_os_error());
+            }
+            let mut transferred = 0u32;
+            let ok = unsafe { GetOverlappedResult(handle, &mut overlapped, &mut transferred, FALSE) };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err != ERROR_PIPE_CONNECTED {
+                    unsafe { CloseHandle(handle) };
+                    return Err(io::Error::from_raw_os_error(err as i32));
+                }
+            }
+        } else if err != ERROR_PIPE_CONNECTED {
             unsafe { CloseHandle(handle) };
             return Err(io::Error::from_raw_os_error(err as i32));
         }
@@ -190,8 +258,8 @@ pub fn connect(name: &str) -> io::Result<(PipeEnd, PipeEnd)> {
                 0,
                 ptr::null(),
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                ptr::null_mut(),
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+            ptr::null_mut(),
             )
         };
         if handle != INVALID_HANDLE_VALUE {
@@ -223,7 +291,7 @@ fn create_instance(name: &str) -> io::Result<HANDLE> {
     let handle = unsafe {
         CreateNamedPipeW(
             wide.as_ptr(),
-            PIPE_ACCESS_DUPLEX,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             64 * 1024,
@@ -262,4 +330,55 @@ fn security() -> (Option<windows_sys::Win32::Foundation::HLOCAL>, Option<SECURIT
 
 fn wide(value: &str) -> Vec<u16> {
     OsStr::new(value).encode_wide().chain(Some(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn pending_read_does_not_block_a_write() {
+        let name = format!(r"\\.\pipe\rustnet-io-{}", std::process::id());
+        let server_name = name.clone();
+        let server = thread::spawn(move || {
+            let (reader, writer) = accept(&server_name).expect("accept");
+            let (got_tx, got_rx) = std::sync::mpsc::channel();
+            let reader = thread::spawn(move || {
+                let first = reader.read_frame().expect("server read");
+                got_tx.send(first).unwrap();
+                let _ = reader.read_frame();
+            });
+            let got = got_rx.recv_timeout(Duration::from_secs(3)).expect("request");
+            writer.write_all(&frame(b"pong")).expect("server write");
+            drop(writer);
+            drop(reader);
+            got
+        });
+        let (read, write) = wait_connect(&name);
+        let client = thread::spawn(move || read.read_frame().expect("client read"));
+        thread::sleep(Duration::from_millis(50));
+        write.write_all(&frame(b"ping")).expect("client write");
+        assert_eq!(client.join().unwrap(), b"pong");
+        assert_eq!(server.join().unwrap(), b"ping");
+    }
+
+    fn wait_connect(name: &str) -> (PipeEnd, PipeEnd) {
+        let mut last = None;
+        for _ in 0..50 {
+            match connect(name) {
+                Ok(ends) => return ends,
+                Err(err) => last = Some(err),
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("connect failed: {}", last.unwrap());
+    }
+
+    fn frame(payload: &[u8]) -> Vec<u8> {
+        let mut out = (payload.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(payload);
+        out
+    }
 }

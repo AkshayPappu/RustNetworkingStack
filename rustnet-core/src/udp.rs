@@ -1,7 +1,7 @@
 //! UDP headers (RFC 768). The checksum covers the IPv4 pseudo-header.
 //! A computed checksum of zero is sent as 0xffff, which is one's-complement zero.
 
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
 use crate::checksum::transport_checksum;
 use crate::ipv4::PROTO_UDP;
@@ -14,7 +14,9 @@ pub struct UdpPacket {
     pub payload: Vec<u8>,
 }
 
-pub fn parse(segment: &[u8], src: Ipv4Addr, dst: Ipv4Addr) -> Result<UdpPacket, StackError> {
+pub fn parse(segment: &[u8], src: impl Into<IpAddr>, dst: impl Into<IpAddr>) -> Result<UdpPacket, StackError> {
+    let src = src.into();
+    let dst = dst.into();
     if segment.len() < 8 {
         return Err(StackError::Truncated);
     }
@@ -25,8 +27,9 @@ pub fn parse(segment: &[u8], src: Ipv4Addr, dst: Ipv4Addr) -> Result<UdpPacket, 
         return Err(StackError::Truncated);
     }
     let checksum = u16::from_be_bytes([segment[6], segment[7]]);
-    // IPv4 allows a zero checksum, which means "not computed".
-    if checksum != 0 && transport_checksum(src, dst, PROTO_UDP, &segment[..length]) != 0 {
+    // IPv4 allows a zero checksum, which means "not computed". IPv6 does not.
+    let checksum_required = matches!(src, IpAddr::V6(_)) || checksum != 0;
+    if checksum_required && transport_checksum(src, dst, PROTO_UDP, &segment[..length]) != 0 {
         return Err(StackError::BadChecksum);
     }
     Ok(UdpPacket {
@@ -36,7 +39,9 @@ pub fn parse(segment: &[u8], src: Ipv4Addr, dst: Ipv4Addr) -> Result<UdpPacket, 
     })
 }
 
-pub fn build(src_port: u16, dst_port: u16, payload: &[u8], src: Ipv4Addr, dst: Ipv4Addr) -> Result<Vec<u8>, StackError> {
+pub fn build(src_port: u16, dst_port: u16, payload: &[u8], src: impl Into<IpAddr>, dst: impl Into<IpAddr>) -> Result<Vec<u8>, StackError> {
+    let src = src.into();
+    let dst = dst.into();
     let length = 8 + payload.len();
     if length > u16::MAX as usize {
         return Err(StackError::TooBig);
@@ -60,8 +65,8 @@ mod tests {
 
     #[test]
     fn checksum_roundtrip() {
-        let src = Ipv4Addr::new(10, 0, 0, 1);
-        let dst = Ipv4Addr::new(10, 0, 0, 2);
+        let src = std::net::Ipv4Addr::new(10, 0, 0, 1);
+        let dst = std::net::Ipv4Addr::new(10, 0, 0, 2);
         let seg = build(40000, 9, b"hi", src, dst).unwrap();
         let parsed = parse(&seg, src, dst).unwrap();
         assert_eq!(parsed.src_port, 40000);

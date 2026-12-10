@@ -1,5 +1,5 @@
 use std::io::{self, Read};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\rustnet";
 
@@ -7,26 +7,26 @@ const MAX_BLOB: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientMsg {
-    TcpConnect { cookie: u64, dst: Ipv4Addr, port: u16 },
+    TcpConnect { cookie: u64, dst: IpAddr, port: u16 },
     TcpListen { cookie: u64, port: u16 },
     TcpSend { cookie: u64, conn: u64, data: Vec<u8> },
     TcpClose { conn: u64 },
     UdpBind { cookie: u64, port: u16 },
-    UdpSend { cookie: u64, bind: u64, dst: Ipv4Addr, port: u16, data: Vec<u8> },
+    UdpSend { cookie: u64, bind: u64, dst: IpAddr, port: u16, data: Vec<u8> },
     UdpClose { bind: u64 },
     Unlisten { listener: u64 },
-    IcmpEcho { cookie: u64, dst: Ipv4Addr, payload: Vec<u8> },
+    IcmpEcho { cookie: u64, dst: IpAddr, payload: Vec<u8> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerMsg {
     Connected { cookie: u64, conn: u64 },
     Listening { cookie: u64, listener: u64 },
-    Accepted { listener: u64, conn: u64, src: Ipv4Addr, src_port: u16 },
+    Accepted { listener: u64, conn: u64, src: IpAddr, src_port: u16 },
     Data { conn: u64, bytes: Vec<u8> },
     UdpBound { cookie: u64, bind: u64, port: u16 },
-    UdpDatagram { bind: u64, src: Ipv4Addr, src_port: u16, bytes: Vec<u8> },
-    IcmpReply { cookie: u64, src: Ipv4Addr, rtt_ms: u32, payload: Vec<u8> },
+    UdpDatagram { bind: u64, src: IpAddr, src_port: u16, bytes: Vec<u8> },
+    IcmpReply { cookie: u64, src: IpAddr, rtt_ms: u32, payload: Vec<u8> },
     Closed { conn: u64, reason: String },
     Error { cookie: u64, message: String },
     Ack { cookie: u64, n: u32 },
@@ -256,8 +256,17 @@ fn put_u32(out: &mut Vec<u8>, value: u32) {
 fn put_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
-fn put_ip(out: &mut Vec<u8>, ip: Ipv4Addr) {
-    out.extend_from_slice(&ip.octets());
+fn put_ip(out: &mut Vec<u8>, ip: IpAddr) {
+    match ip {
+        IpAddr::V4(ip) => {
+            out.push(4);
+            out.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            out.push(6);
+            out.extend_from_slice(&ip.octets());
+        }
+    }
 }
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     put_u32(out, bytes.len() as u32);
@@ -285,8 +294,16 @@ impl<'a> Reader<'a> {
     fn u64(&mut self) -> io::Result<u64> {
         self.take(8).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
     }
-    fn ip(&mut self) -> io::Result<Ipv4Addr> {
-        self.take(4).map(|b| Ipv4Addr::new(b[0], b[1], b[2], b[3]))
+    fn ip(&mut self) -> io::Result<IpAddr> {
+        match self.u8()? {
+            4 => self.take(4).map(|b| IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3]))),
+            6 => self.take(16).map(|b| {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(b);
+                IpAddr::V6(Ipv6Addr::from(octets))
+            }),
+            other => Err(bad(format!("unknown address family {other}"))),
+        }
     }
     fn bytes(&mut self) -> io::Result<Vec<u8>> {
         let len = self.u32()? as usize;
@@ -334,12 +351,18 @@ mod tests {
         };
         let server = ServerMsg::IcmpReply {
             cookie: 4,
-            src: Ipv4Addr::new(1, 1, 1, 1),
+            src: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
             rtt_ms: 12,
             payload: b"abc".to_vec(),
         };
+        let v6 = ClientMsg::TcpConnect {
+            cookie: 8,
+            dst: IpAddr::V6(Ipv6Addr::new(0xfd00, 0x200, 0, 0, 0, 0, 0, 2)),
+            port: 443,
+        };
         assert_eq!(ClientMsg::decode(&client.encode()).unwrap(), client);
         assert_eq!(ServerMsg::decode(&server.encode()).unwrap(), server);
+        assert_eq!(ClientMsg::decode(&v6.encode()).unwrap(), v6);
         let mut cursor = Cursor::new(client.frame());
         let body = read_frame(&mut cursor).unwrap();
         assert_eq!(ClientMsg::decode(&body).unwrap(), client);

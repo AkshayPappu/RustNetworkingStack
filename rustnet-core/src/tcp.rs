@@ -6,7 +6,7 @@
 //! scale, SACK, or congestion control.
 
 use std::collections::VecDeque;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
 use crate::checksum::transport_checksum;
 use crate::ipv4::PROTO_TCP;
@@ -67,7 +67,9 @@ impl TcpSegment {
     }
 }
 
-pub fn parse(segment: &[u8], src: Ipv4Addr, dst: Ipv4Addr) -> Result<TcpSegment, StackError> {
+pub fn parse(segment: &[u8], src: impl Into<IpAddr>, dst: impl Into<IpAddr>) -> Result<TcpSegment, StackError> {
+    let src = src.into();
+    let dst = dst.into();
     if segment.len() < 20 {
         return Err(StackError::Truncated);
     }
@@ -120,9 +122,11 @@ pub fn build(
     window: u16,
     mss: Option<u16>,
     payload: &[u8],
-    src: Ipv4Addr,
-    dst: Ipv4Addr,
+    src: impl Into<IpAddr>,
+    dst: impl Into<IpAddr>,
 ) -> Vec<u8> {
+    let src = src.into();
+    let dst = dst.into();
     let option_len = if mss.is_some() { 4 } else { 0 };
     let header_len = 20 + option_len;
     let mut buf = vec![0u8; header_len + payload.len()];
@@ -172,7 +176,7 @@ pub struct OutSeg {
 pub struct Tcb {
     pub state: TcpState,
     pub local_port: u16,
-    pub remote_ip: Ipv4Addr,
+    pub remote_ip: IpAddr,
     pub remote_port: u16,
     pub listener_id: Option<u64>,
     pub iss: u32,
@@ -212,7 +216,7 @@ pub struct Tcb {
 
 pub struct OpenParams {
     pub local_port: u16,
-    pub remote_ip: Ipv4Addr,
+    pub remote_ip: IpAddr,
     pub remote_port: u16,
     pub listener_id: Option<u64>,
     pub iss: u32,
@@ -882,8 +886,8 @@ mod tests {
 
     #[test]
     fn segment_roundtrip_carries_mss() {
-        let src = Ipv4Addr::new(10, 0, 0, 1);
-        let dst = Ipv4Addr::new(10, 0, 0, 2);
+        let src = std::net::Ipv4Addr::new(10, 0, 0, 1);
+        let dst = std::net::Ipv4Addr::new(10, 0, 0, 2);
         let raw = build(1234, 80, 100, 0, SYN, 16384, Some(1240), &[], src, dst);
         let seg = parse(&raw, src, dst).unwrap();
         assert_eq!(seg.src_port, 1234);

@@ -1,11 +1,13 @@
-//! Socket table. One thread owns a [`Stack`]. It demultiplexes IPv4 packets
-//! into ICMP, UDP, and TCP, and it is the only place protocol state changes.
+//! Socket table. One thread owns a [`Stack`]. It demultiplexes IPv4 and IPv6
+//! packets into ICMP, UDP, and TCP, and it is the only place protocol state changes.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::icmp;
+use crate::icmpv6;
 use crate::ipv4::{self, Ipv4Header, Ipv4Params, PROTO_ICMP, PROTO_TCP, PROTO_UDP};
+use crate::ipv6::{self, PROTO_ICMPV6};
 use crate::phy::PacketIo;
 use crate::tcp::{self, OpenParams, OutSeg, Tcb, TcpSegment, TcpState};
 use crate::udp;
@@ -46,6 +48,7 @@ impl std::error::Error for StackError {}
 #[derive(Debug, Clone)]
 pub struct StackConfig {
     pub local_ip: Ipv4Addr,
+    pub local_ipv6: Option<Ipv6Addr>,
     pub mtu: usize,
     pub recv_capacity: usize,
     pub rto_ms: u64,
@@ -57,6 +60,7 @@ impl StackConfig {
     pub fn new(local_ip: Ipv4Addr) -> Self {
         Self {
             local_ip,
+            local_ipv6: None,
             mtu: 1280,
             recv_capacity: 16_384,
             rto_ms: 1_000,
@@ -64,32 +68,28 @@ impl StackConfig {
             timewait_ms: 2_000,
         }
     }
-
-    fn mss(&self) -> u16 {
-        self.mtu.saturating_sub(40).clamp(1, 65_535) as u16
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StackEvent {
     Connected { conn: u64 },
-    Accepted { listener: u64, conn: u64, src: Ipv4Addr, src_port: u16 },
+    Accepted { listener: u64, conn: u64, src: IpAddr, src_port: u16 },
     Reset { conn: u64, reason: String },
     /// ICMP said a UDP datagram could not be delivered.
-    UdpUnreachable { bind: u64, host: Ipv4Addr, port: u16 },
+    UdpUnreachable { bind: u64, host: IpAddr, port: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IcmpReply {
     pub id: u16,
     pub seq: u16,
-    pub src: Ipv4Addr,
+    pub src: IpAddr,
     pub payload: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UdpDatagram {
-    pub src: Ipv4Addr,
+    pub src: IpAddr,
     pub src_port: u16,
     pub data: Vec<u8>,
 }
@@ -133,7 +133,7 @@ pub struct Stack<P: PacketIo> {
     next_port: u16,
     tcp: HashMap<u64, Tcb>,
     /// (remote ip, remote port, local port) -> connection id.
-    tcp_index: HashMap<(Ipv4Addr, u16, u16), u64>,
+    tcp_index: HashMap<(IpAddr, u16, u16), u64>,
     listeners: HashMap<u16, Listener>,
     listener_by_id: HashMap<u64, u16>,
     udp: HashMap<u64, UdpSocket>,
@@ -208,9 +208,19 @@ impl<P: PacketIo> Stack<P> {
         self.icmp_replies.drain(..).collect()
     }
 
-    pub fn icmp_echo(&mut self, dst: Ipv4Addr, id: u16, seq: u16, payload: &[u8]) -> Result<(), StackError> {
-        let message = icmp::build_echo(false, id, seq, payload);
-        self.send_ip(dst, PROTO_ICMP, &message)?;
+    pub fn icmp_echo(&mut self, dst: impl Into<IpAddr>, id: u16, seq: u16, payload: &[u8]) -> Result<(), StackError> {
+        let dst = dst.into();
+        match dst {
+            IpAddr::V4(_) => {
+                let message = icmp::build_echo(false, id, seq, payload);
+                self.send_ip(dst, PROTO_ICMP, &message)?;
+            }
+            IpAddr::V6(dst_v6) => {
+                let src = self.config.local_ipv6.ok_or(StackError::NoSocket)?;
+                let message = icmpv6::build_echo(false, id, seq, payload, src, dst_v6);
+                self.send_ip(dst, PROTO_ICMPV6, &message)?;
+            }
+        }
         self.icmp_pending.insert((id, seq));
         Ok(())
     }
@@ -237,12 +247,15 @@ impl<P: PacketIo> Stack<P> {
         Ok(())
     }
 
-    pub fn udp_send(&mut self, id: u64, dst: Ipv4Addr, dst_port: u16, data: &[u8]) -> Result<(), StackError> {
+    pub fn udp_send(&mut self, id: u64, dst: impl Into<IpAddr>, dst_port: u16, data: &[u8]) -> Result<(), StackError> {
+        let dst = dst.into();
         let src_port = self.udp.get(&id).ok_or(StackError::NoSocket)?.port;
-        if 20 + 8 + data.len() > self.config.mtu {
+        let src = self.local_for(dst)?;
+        let overhead = if dst.is_ipv6() { 48 } else { 28 };
+        if overhead + data.len() > self.config.mtu {
             return Err(StackError::TooBig);
         }
-        let segment = udp::build(src_port, dst_port, data, self.config.local_ip, dst)?;
+        let segment = udp::build(src_port, dst_port, data, src, dst)?;
         self.send_ip(dst, PROTO_UDP, &segment)
     }
 
@@ -251,7 +264,8 @@ impl<P: PacketIo> Stack<P> {
         Ok(sock.queue.pop_front())
     }
 
-    pub fn tcp_connect(&mut self, dst: Ipv4Addr, port: u16) -> Result<u64, StackError> {
+    pub fn tcp_connect(&mut self, dst: impl Into<IpAddr>, port: u16) -> Result<u64, StackError> {
+        let dst = dst.into();
         let local_port = self.alloc_port()?;
         let id = self.alloc_id();
         let (tcb, syn) = Tcb::active(self.open_params(local_port, dst, port, None));
@@ -317,14 +331,28 @@ impl<P: PacketIo> Stack<P> {
         self.tcp.get(&id).map(|tcb| tcb.state)
     }
 
-    fn open_params(&mut self, local_port: u16, remote_ip: Ipv4Addr, remote_port: u16, listener_id: Option<u64>) -> OpenParams {
+    fn mss_for(&self, remote: IpAddr) -> u16 {
+        let overhead = if remote.is_ipv6() { 60 } else { 40 };
+        self.config.mtu.saturating_sub(overhead).clamp(1, 65_535) as u16
+    }
+
+    fn local_for(&self, dst: IpAddr) -> Result<IpAddr, StackError> {
+        match dst {
+            IpAddr::V4(_) => Ok(IpAddr::V4(self.config.local_ip)),
+            IpAddr::V6(_) => self.config.local_ipv6.map(IpAddr::V6).ok_or(StackError::NoSocket),
+        }
+    }
+
+    fn open_params(&mut self, local_port: u16, remote_ip: impl Into<IpAddr>, remote_port: u16, listener_id: Option<u64>) -> OpenParams {
+        let remote_ip = remote_ip.into();
+        let our_mss = self.mss_for(remote_ip);
         OpenParams {
             local_port,
             remote_ip,
             remote_port,
             listener_id,
             iss: self.iss_next(),
-            our_mss: self.config.mss(),
+            our_mss,
             recv_cap: self.config.recv_capacity.min(65_535),
             rto_ms: self.config.rto_ms,
             max_retries: self.config.max_retries,
@@ -335,6 +363,10 @@ impl<P: PacketIo> Stack<P> {
 
     fn input_packet(&mut self, raw: &[u8]) {
         self.counters.rx += 1;
+        if raw.first().copied().unwrap_or(0) >> 4 == 6 {
+            self.input_ipv6(raw);
+            return;
+        }
         let packet = match ipv4::parse(raw) {
             Ok(packet) => packet,
             Err(_) => {
@@ -358,6 +390,119 @@ impl<P: PacketIo> Stack<P> {
         }
     }
 
+    fn input_ipv6(&mut self, raw: &[u8]) {
+        let packet = match ipv6::parse(raw) {
+            Ok(packet) => packet,
+            Err(_) => {
+                self.counters.rx_drop += 1;
+                return;
+            }
+        };
+        let Some(local) = self.config.local_ipv6 else {
+            self.counters.rx_drop += 1;
+            return;
+        };
+        let unicast = packet.header.dst == local;
+        let solicit = packet.header.dst == ipv6::solicited_node(local);
+        if !unicast && !solicit {
+            self.counters.rx_drop += 1;
+            return;
+        }
+        match packet.header.next_header {
+            PROTO_ICMPV6 => self.input_icmpv6(local, &packet.header, &packet.payload),
+            PROTO_UDP if unicast => self.input_udp6(&packet.header, &packet.payload),
+            PROTO_TCP if unicast => self.input_tcp6(&packet.header, &packet.payload),
+            _ => self.counters.rx_drop += 1,
+        }
+    }
+
+    fn input_icmpv6(&mut self, local: Ipv6Addr, ip: &ipv6::Ipv6Header, payload: &[u8]) {
+        let message = match icmpv6::parse(payload, ip.src, ip.dst) {
+            Ok(message) => message,
+            Err(_) => {
+                self.counters.rx_drop += 1;
+                return;
+            }
+        };
+        match message.icmp_type {
+            icmpv6::ECHO_REQUEST if ip.dst == local => {
+                let reply = icmpv6::build_echo(true, message.id, message.seq, &message.rest, local, ip.src);
+                let _ = self.send_ip(ip.src, PROTO_ICMPV6, &reply);
+            }
+            icmpv6::ECHO_REPLY if ip.dst == local => {
+                if self.icmp_pending.remove(&(message.id, message.seq)) {
+                    self.icmp_replies.push_back(IcmpReply {
+                        id: message.id,
+                        seq: message.seq,
+                        src: IpAddr::V6(ip.src),
+                        payload: message.rest,
+                    });
+                }
+            }
+            icmpv6::NEIGHBOR_SOLICIT if ip.hop_limit == 255 && message.target == Some(local) => {
+                let advert = icmpv6::build_neighbor_advert(local, ip.src, local);
+                let _ = self.send_ip_hop(IpAddr::V6(ip.src), PROTO_ICMPV6, &advert, 255);
+            }
+            _ => {}
+        }
+    }
+
+    fn input_udp6(&mut self, ip: &ipv6::Ipv6Header, payload: &[u8]) {
+        let datagram = match udp::parse(payload, ip.src, ip.dst) {
+            Ok(datagram) => datagram,
+            Err(_) => {
+                self.counters.rx_drop += 1;
+                return;
+            }
+        };
+        if let Some(id) = self.udp_by_port.get(&datagram.dst_port).copied() {
+            if let Some(sock) = self.udp.get_mut(&id) {
+                if sock.queue.len() < 64 {
+                    sock.queue.push_back(UdpDatagram {
+                        src: IpAddr::V6(ip.src),
+                        src_port: datagram.src_port,
+                        data: datagram.payload,
+                    });
+                }
+            }
+        } else {
+            self.counters.rx_drop += 1;
+        }
+    }
+
+    fn input_tcp6(&mut self, ip: &ipv6::Ipv6Header, payload: &[u8]) {
+        let seg = match tcp::parse(payload, ip.src, ip.dst) {
+            Ok(seg) => seg,
+            Err(_) => {
+                self.counters.rx_drop += 1;
+                return;
+            }
+        };
+        let key = (IpAddr::V6(ip.src), seg.src_port, seg.dst_port);
+        if let Some(id) = self.tcp_index.get(&key).copied() {
+            if let Some(tcb) = self.tcp.get_mut(&id) {
+                tcb.input(&seg, self.now);
+            }
+            return;
+        }
+        if seg.flags & tcp::SYN != 0 && seg.flags & tcp::ACK == 0 {
+            if let Some(listener) = self.listeners.get(&seg.dst_port).map(|l| l.id) {
+                self.accept_syn(listener, IpAddr::V6(ip.src), &seg);
+                return;
+            }
+        }
+        if seg.flags & tcp::RST != 0 {
+            return;
+        }
+        let (seq, ack, flags) = if seg.flags & tcp::ACK != 0 {
+            (seg.ack, 0, tcp::RST)
+        } else {
+            (0, seg.seq.wrapping_add(seg.seq_len()), tcp::RST | tcp::ACK)
+        };
+        let bytes = tcp::build(seg.dst_port, seg.src_port, seq, ack, flags, 0, None, &[], ip.dst, ip.src);
+        let _ = self.send_ip(ip.src, PROTO_TCP, &bytes);
+    }
+
     fn input_icmp(&mut self, ip: &Ipv4Header, payload: &[u8]) {
         let message = match icmp::parse(payload) {
             Ok(message) => message,
@@ -376,7 +521,7 @@ impl<P: PacketIo> Stack<P> {
                     self.icmp_replies.push_back(IcmpReply {
                         id: message.id,
                         seq: message.seq,
-                        src: ip.src,
+                        src: IpAddr::V4(ip.src),
                         payload: message.rest,
                     });
                 }
@@ -404,14 +549,14 @@ impl<P: PacketIo> Stack<P> {
             if let Some(id) = self.udp_by_port.get(&src_port).copied() {
                 self.events.push_back(StackEvent::UdpUnreachable {
                     bind: id,
-                    host: header.dst,
+                    host: IpAddr::V4(header.dst),
                     port: dst_port,
                 });
             }
             return;
         }
         if header.protocol == PROTO_TCP {
-            let key = (header.dst, dst_port, src_port);
+            let key = (IpAddr::V4(header.dst), dst_port, src_port);
             if let Some(id) = self.tcp_index.get(&key).copied() {
                 if let Some(tcb) = self.tcp.get_mut(&id) {
                     tcb.abort();
@@ -435,7 +580,7 @@ impl<P: PacketIo> Stack<P> {
             if let Some(sock) = self.udp.get_mut(&id) {
                 if sock.queue.len() < 64 {
                     sock.queue.push_back(UdpDatagram {
-                        src: ip.src,
+                        src: IpAddr::V4(ip.src),
                         src_port: datagram.src_port,
                         data: datagram.payload,
                     });
@@ -456,7 +601,7 @@ impl<P: PacketIo> Stack<P> {
                 return;
             }
         };
-        let key = (ip.src, seg.src_port, seg.dst_port);
+        let key = (IpAddr::V4(ip.src), seg.src_port, seg.dst_port);
         if let Some(id) = self.tcp_index.get(&key).copied() {
             if let Some(tcb) = self.tcp.get_mut(&id) {
                 tcb.input(&seg, self.now);
@@ -472,7 +617,8 @@ impl<P: PacketIo> Stack<P> {
         self.reject_tcp(ip, &seg);
     }
 
-    fn accept_syn(&mut self, listener_id: u64, remote: Ipv4Addr, seg: &TcpSegment) {
+    fn accept_syn(&mut self, listener_id: u64, remote: impl Into<IpAddr>, seg: &TcpSegment) {
+        let remote = remote.into();
         let half_open = self
             .tcp
             .values()
@@ -603,6 +749,7 @@ impl<P: PacketIo> Stack<P> {
             let tcb = self.tcp.get(&id).ok_or(StackError::NoSocket)?;
             (tcb.local_port, tcb.remote_port, tcb.remote_ip)
         };
+        let src = self.local_for(dst)?;
         let bytes = tcp::build(
             src_port,
             dst_port,
@@ -612,26 +759,42 @@ impl<P: PacketIo> Stack<P> {
             seg.window,
             seg.mss,
             &seg.payload,
-            self.config.local_ip,
+            src,
             dst,
         );
         self.send_ip(dst, PROTO_TCP, &bytes)
     }
 
-    fn send_ip(&mut self, dst: Ipv4Addr, protocol: u8, payload: &[u8]) -> Result<(), StackError> {
-        if ipv4::HEADER_LEN + payload.len() > self.config.mtu {
-            return Err(StackError::TooBig);
-        }
-        let packet = ipv4::build(Ipv4Params {
-            identification: self.ip_id,
-            ttl: 64,
-            protocol,
-            src: self.config.local_ip,
-            dst,
-            df: true,
-            payload,
-        })?;
-        self.ip_id = self.ip_id.wrapping_add(1);
+    fn send_ip(&mut self, dst: impl Into<IpAddr>, protocol: u8, payload: &[u8]) -> Result<(), StackError> {
+        self.send_ip_hop(dst.into(), protocol, payload, 64)
+    }
+
+    fn send_ip_hop(&mut self, dst: IpAddr, protocol: u8, payload: &[u8], hop: u8) -> Result<(), StackError> {
+        let packet = match dst {
+            IpAddr::V4(dst) => {
+                if ipv4::HEADER_LEN + payload.len() > self.config.mtu {
+                    return Err(StackError::TooBig);
+                }
+                let packet = ipv4::build(Ipv4Params {
+                    identification: self.ip_id,
+                    ttl: hop,
+                    protocol,
+                    src: self.config.local_ip,
+                    dst,
+                    df: true,
+                    payload,
+                })?;
+                self.ip_id = self.ip_id.wrapping_add(1);
+                packet
+            }
+            IpAddr::V6(dst) => {
+                let src = self.config.local_ipv6.ok_or(StackError::NoSocket)?;
+                if ipv6::HEADER_LEN + payload.len() > self.config.mtu {
+                    return Err(StackError::TooBig);
+                }
+                ipv6::build(src, dst, protocol, hop, payload)?
+            }
+        };
         self.counters.tx += 1;
         self.phy.send(&packet)
     }

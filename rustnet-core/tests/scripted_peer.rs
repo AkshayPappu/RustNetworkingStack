@@ -1,10 +1,12 @@
 //! A scripted peer speaks just enough ICMP, UDP, and TCP to exercise the stack
 //! without sharing its state machine.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use rustnet_core::icmp::{self, IcmpMessage};
+use rustnet_core::icmpv6;
 use rustnet_core::ipv4::{self, Ipv4Packet, Ipv4Params, PROTO_ICMP, PROTO_TCP, PROTO_UDP};
+use rustnet_core::ipv6::{self, PROTO_ICMPV6};
 use rustnet_core::phy::{ChannelPhy, PacketIo};
 use rustnet_core::tcp::{self, ACK, FIN, PSH, SYN};
 use rustnet_core::udp;
@@ -71,7 +73,7 @@ fn ping_and_echo_reply() {
     stack.poll(1).unwrap();
     let replies = stack.take_icmp_replies();
     assert_eq!(replies.len(), 1);
-    assert_eq!(replies[0].src, peer_ip);
+    assert_eq!(replies[0].src, IpAddr::V4(peer_ip));
     assert_eq!(replies[0].payload, b"abc");
 }
 
@@ -117,7 +119,7 @@ fn udp_reflect_and_port_unreachable() {
     send_ip(&mut peer, peer_ip, stack_ip, PROTO_UDP, &reply);
     stack.poll(1).unwrap();
     let got = stack.udp_recv(id).unwrap().unwrap();
-    assert_eq!(got.src, peer_ip);
+    assert_eq!(got.src, IpAddr::V4(peer_ip));
     assert_eq!(got.src_port, 9);
     assert_eq!(got.data, b"echo-hi");
 
@@ -129,6 +131,32 @@ fn udp_reflect_and_port_unreachable() {
     let message = icmp::parse(&unreach.payload).unwrap();
     assert_eq!(message.icmp_type, icmp::DEST_UNREACHABLE);
     assert_eq!(message.code, icmp::PORT_UNREACHABLE);
+}
+
+#[test]
+fn udp_carries_a_dns_answer() {
+    let stack_ip = Ipv4Addr::new(10, 0, 0, 1);
+    let peer_ip = Ipv4Addr::new(1, 1, 1, 1);
+    let (stack_phy, mut peer) = ChannelPhy::pair();
+    let mut stack = Stack::new(stack_phy, config(stack_ip));
+
+    let id = stack.udp_bind(0).unwrap();
+    let local = stack.udp_port(id).unwrap();
+    stack.udp_send(id, peer_ip, 53, b"query").unwrap();
+    let sent = recv(&mut peer);
+    let datagram = udp::parse(&sent.payload, stack_ip, peer_ip).unwrap();
+    assert_eq!(datagram.dst_port, 53);
+
+    let answer = [
+        0x12u8, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x07, b'e', b'x', b'a', b'm', b'p',
+        b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00, 0x01, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x3c, 0x00, 0x04, 93, 184, 216, 34,
+    ];
+    let reply = udp::build(53, local, &answer, peer_ip, stack_ip).unwrap();
+    send_ip(&mut peer, peer_ip, stack_ip, PROTO_UDP, &reply);
+    stack.poll(1).unwrap();
+    let got = stack.udp_recv(id).unwrap().unwrap();
+    assert_eq!(got.data, answer);
 }
 
 #[test]
@@ -375,4 +403,114 @@ fn bad_checksum_is_dropped() {
     stack.poll(1).unwrap();
     assert!(stack.counters.rx_drop >= 1);
     assert!(peer.try_recv().unwrap().is_none());
+}
+
+fn v6_config() -> (StackConfig, Ipv6Addr) {
+    let local = Ipv6Addr::new(0xfd00, 0x200, 0, 0, 0, 0, 0, 2);
+    let mut config = StackConfig::new(Ipv4Addr::new(10, 0, 0, 1));
+    config.local_ipv6 = Some(local);
+    config.rto_ms = 100;
+    (config, local)
+}
+
+fn recv6(phy: &mut ChannelPhy) -> rustnet_core::ipv6::Ipv6Packet {
+    let bytes = phy.try_recv().unwrap().expect("peer expected a packet");
+    ipv6::parse(&bytes).expect("peer received a valid IPv6 packet")
+}
+
+fn send6(phy: &mut ChannelPhy, src: Ipv6Addr, dst: Ipv6Addr, next: u8, hop: u8, payload: &[u8]) {
+    phy.send(&ipv6::build(src, dst, next, hop, payload).unwrap()).unwrap();
+}
+
+#[test]
+fn ipv6_echo_and_neighbor_advertisement() {
+    let peer_ip = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    let (config, stack_ip) = v6_config();
+    let (stack_phy, mut peer) = ChannelPhy::pair();
+    let mut stack = Stack::new(stack_phy, config);
+
+    stack.icmp_echo(peer_ip, 7, 1, b"abc").unwrap();
+    let request = recv6(&mut peer);
+    assert_eq!(request.header.next_header, PROTO_ICMPV6);
+    assert_eq!(request.header.hop_limit, 64);
+    let message = icmpv6::parse(&request.payload, stack_ip, peer_ip).unwrap();
+    assert_eq!(message.icmp_type, icmpv6::ECHO_REQUEST);
+
+    send6(
+        &mut peer,
+        peer_ip,
+        stack_ip,
+        PROTO_ICMPV6,
+        64,
+        &icmpv6::build_echo(true, 7, 1, b"abc", peer_ip, stack_ip),
+    );
+    stack.poll(1).unwrap();
+    let replies = stack.take_icmp_replies();
+    assert_eq!(replies[0].src, IpAddr::V6(peer_ip));
+
+    let solicit = icmpv6::build_neighbor_solicit(peer_ip, ipv6::solicited_node(stack_ip), stack_ip);
+    send6(&mut peer, peer_ip, ipv6::solicited_node(stack_ip), PROTO_ICMPV6, 255, &solicit);
+    stack.poll(2).unwrap();
+    let advert = recv6(&mut peer);
+    assert_eq!(advert.header.hop_limit, 255);
+    let parsed = icmpv6::parse(&advert.payload, stack_ip, peer_ip).unwrap();
+    assert_eq!(parsed.icmp_type, icmpv6::NEIGHBOR_ADVERT);
+    assert_eq!(parsed.target, Some(stack_ip));
+}
+
+#[test]
+fn ipv6_udp_datagram() {
+    let peer_ip = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    let (config, stack_ip) = v6_config();
+    let (stack_phy, mut peer) = ChannelPhy::pair();
+    let mut stack = Stack::new(stack_phy, config);
+    let id = stack.udp_bind(0).unwrap();
+    let local = stack.udp_port(id).unwrap();
+    stack.udp_send(id, peer_ip, 9, b"hi").unwrap();
+    let sent = recv6(&mut peer);
+    let datagram = udp::parse(&sent.payload, stack_ip, peer_ip).unwrap();
+    assert_eq!(datagram.payload, b"hi");
+    assert_eq!(sent.header.next_header, PROTO_UDP);
+
+    let reply = udp::build(9, local, b"echo-hi", peer_ip, stack_ip).unwrap();
+    send6(&mut peer, peer_ip, stack_ip, PROTO_UDP, 64, &reply);
+    stack.poll(1).unwrap();
+    let got = stack.udp_recv(id).unwrap().unwrap();
+    assert_eq!(got.src, IpAddr::V6(peer_ip));
+    assert_eq!(got.data, b"echo-hi");
+}
+
+#[test]
+fn ipv6_tcp_handshake() {
+    let peer_ip = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
+    let (config, stack_ip) = v6_config();
+    let (stack_phy, mut peer) = ChannelPhy::pair();
+    let mut stack = Stack::new(stack_phy, config);
+    let conn = stack.tcp_connect(peer_ip, 80).unwrap();
+    let syn_ip = recv6(&mut peer);
+    let syn = tcp::parse(&syn_ip.payload, stack_ip, peer_ip).unwrap();
+    assert_eq!(syn.flags & SYN, SYN);
+    assert_eq!(syn.mss, Some(1_220));
+
+    let segment = tcp::build(
+        80,
+        syn.src_port,
+        1_000,
+        syn.seq.wrapping_add(1),
+        SYN | ACK,
+        65_535,
+        Some(1_200),
+        &[],
+        peer_ip,
+        stack_ip,
+    );
+    send6(&mut peer, peer_ip, stack_ip, PROTO_TCP, 64, &segment);
+    stack.poll(10).unwrap();
+    assert!(stack.drain_events().iter().any(|event| matches!(
+        event,
+        StackEvent::Connected { conn: id } if *id == conn
+    )));
+    let ack = tcp::parse(&recv6(&mut peer).payload, stack_ip, peer_ip).unwrap();
+    assert_eq!(ack.flags & ACK, ACK);
+    assert_eq!(ack.ack, 1_001);
 }

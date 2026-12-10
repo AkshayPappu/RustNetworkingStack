@@ -20,19 +20,33 @@ pub fn internet_checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// TCP/UDP checksum over the IPv4 pseudo-header plus the transport segment.
+/// TCP/UDP/ICMPv6 checksum over the pseudo-header plus the transport segment.
 ///
-/// `segment` is the TCP or UDP header and payload, checksum field already set
-/// to zero when computing a value to transmit.
-pub fn transport_checksum(src: std::net::Ipv4Addr, dst: std::net::Ipv4Addr, protocol: u8, segment: &[u8]) -> u16 {
-    let mut buf = Vec::with_capacity(12 + segment.len());
-    buf.extend_from_slice(&src.octets());
-    buf.extend_from_slice(&dst.octets());
-    buf.push(0);
-    buf.push(protocol);
-    buf.extend_from_slice(&(segment.len() as u16).to_be_bytes());
-    buf.extend_from_slice(segment);
-    internet_checksum(&buf)
+/// `segment` is the header and payload, checksum field already set to zero
+/// when computing a value to transmit. IPv4 and IPv6 use different pseudo-headers.
+pub fn transport_checksum(src: std::net::IpAddr, dst: std::net::IpAddr, protocol: u8, segment: &[u8]) -> u16 {
+    match (src, dst) {
+        (std::net::IpAddr::V4(src), std::net::IpAddr::V4(dst)) => {
+            let mut buf = Vec::with_capacity(12 + segment.len());
+            buf.extend_from_slice(&src.octets());
+            buf.extend_from_slice(&dst.octets());
+            buf.push(0);
+            buf.push(protocol);
+            buf.extend_from_slice(&(segment.len() as u16).to_be_bytes());
+            buf.extend_from_slice(segment);
+            internet_checksum(&buf)
+        }
+        (std::net::IpAddr::V6(src), std::net::IpAddr::V6(dst)) => {
+            let mut buf = Vec::with_capacity(40 + segment.len());
+            buf.extend_from_slice(&src.octets());
+            buf.extend_from_slice(&dst.octets());
+            buf.extend_from_slice(&(segment.len() as u32).to_be_bytes());
+            buf.extend_from_slice(&[0, 0, 0, protocol]);
+            buf.extend_from_slice(segment);
+            internet_checksum(&buf)
+        }
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
